@@ -268,6 +268,8 @@ def _set_ladder_fit_metadata(fsa: FsaFile, strategy: str, note: str | None = Non
             note = f"Missing expected ladder steps: {missing_txt} bp"
         else:
             note = "All expected ladder steps were fitted."
+    if strategy == "auto_full" and getattr(fsa, "liz_range_validation_note", ""):
+        note = f"{note} {fsa.liz_range_validation_note}"
     fsa.ladder_fit_note = note
     return fsa
 

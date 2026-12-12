@@ -860,6 +860,68 @@ def _liz_core_supports_early_anchor_waiver(
     )
 
 
+_LIZ_RANGE_NOTE = "LIZ start heuristics waived using independently checked 100-400 bp anchors."
+
+
+def _clonality_liz_range_supported(
+    fsa: FsaFile, scans: np.ndarray, sizes: np.ndarray, trace: np.ndarray,
+) -> bool:
+    """Additional evidence for a complete native fit rejected only at the start."""
+    from scipy.signal import find_peaks
+
+    from core.analysis._constants import (
+        LADDER_FIT_AUTO_ACCEPT_RULES, LADDER_FIT_PROFILE_CLONALITY_LIZ500,
+        STRICT_LADDER_SIGNAL_RULES,
+    )
+    from core.assay_config import MIN_SIZE_STANDARD_HEIGHT_LIZ
+    from fraggler.ladders import LADDERS
+
+    assessment = getattr(fsa, "rust_ladder_review_assessment", {}) or {}
+    if (
+        getattr(fsa, "analysis_id", None) != "clonality"
+        or getattr(fsa, "ladder", None) != "LIZ500_250"
+        or getattr(fsa, "ladder_fit_profile", None) != LADDER_FIT_PROFILE_CLONALITY_LIZ500
+        or assessment.get("suggested_review") is not False
+        or assessment.get("reason_codes") != []
+        or assessment.get("primary_reason")
+        or getattr(fsa, "rust_selected_strong_baseline_anchor_count", 0)
+        or getattr(fsa, "rust_guardrail_review_required", False)
+        or scans[1] - scans[0] > 160.0
+    ):
+        return False
+    expected = np.asarray(LADDERS["LIZ500_250"]["sizes"], dtype=float)
+    if sizes.shape != expected.shape or not np.allclose(sizes, expected, atol=1e-6, rtol=0):
+        return False
+
+    central = (expected >= 100) & (expected <= 400)
+    edge_floor = STRICT_LADDER_SIGNAL_RULES["LIZ500"]["height_floor"]
+    floors = np.where(central, MIN_SIZE_STANDARD_HEIGHT_LIZ, edge_floor)
+    floors[expected < 100] = 55.0
+    peaks, props = find_peaks(trace, height=55.0, prominence=55.0)
+    support = np.minimum(props["peak_heights"], props["prominences"])
+    for scan, floor in zip(scans, floors):
+        if not np.any((np.abs(peaks - scan) <= 1) & (support >= floor)):
+            return False
+
+    # A spline can interpolate even a wrongly assigned peak perfectly. Predict
+    # each central anchor without itself and the edges without any edge data.
+    x, y = scans[central], expected[central]
+    trend = np.polyfit(x, y, 2)
+    errors = np.abs(np.polyval(trend, scans) - expected)
+    for i in np.flatnonzero(central):
+        keep = central.copy()
+        keep[i] = False
+        fit = np.polyfit(scans[keep], expected[keep], 2)
+        errors[i] = abs(np.polyval(fit, scans[i]) - expected[i])
+    rules = LADDER_FIT_AUTO_ACCEPT_RULES[LADDER_FIT_PROFILE_CLONALITY_LIZ500]
+    r2 = 1 - np.sum(errors[central] ** 2) / np.sum((y - y.mean()) ** 2)
+    return bool(
+        np.max(errors) <= rules["max_abs_error_bp"]
+        and np.mean(errors[central]) <= rules["mean_abs_error_bp"]
+        and r2 >= rules["r2_floor"]
+    )
+
+
 def _validate_rust_anchor_selection(
     fsa: FsaFile,
     scan_indices: list[int],
@@ -939,6 +1001,14 @@ def _validate_rust_anchor_selection(
     if np.isfinite(median_signal) and median_signal < 35.0:
         return False, f"LIZ anchor signal too weak (median {median_signal:.1f})"
 
+    # A missing 50 bp peak can lower the early median enough to bypass
+    # every relative start check. Never calibrate against a flat baseline.
+    if getattr(fsa, "analysis_id", None) == "clonality" and getattr(fsa, "ladder", None) == "LIZ500_250":
+        for bp, scan in zip(expected_bps, scan_indices):
+            window = validation_trace[max(0, int(scan) - 1):int(scan) + 2]
+            if not np.any(window > 0):
+                return False, f"LIZ anchor has no signal at {bp:g} bp"
+
     early_anchor_waiver = _liz_core_supports_early_anchor_waiver(
         scans, np.asarray(expected_bps, dtype=float), validation_trace,
     )
@@ -946,6 +1016,11 @@ def _validate_rust_anchor_selection(
     # LIZ control failures often start by missing the 35/50 bp anchors and
     # replacing them with low baseline shoulders or dye blobs. Tighten the
     # first-anchor checks so these fits are rejected before hydration.
+    def check_start_failure(reason: str) -> tuple[bool, str]:
+        if _clonality_liz_range_supported(fsa, scans, np.asarray(expected_bps), validation_trace):
+            return True, _LIZ_RANGE_NOTE
+        return False, reason
+
     first_signals = anchor_signal[: min(3, anchor_signal.size)]
     relaxed_external_liz_first_anchor = False
     if first_signals.size:
@@ -965,7 +1040,7 @@ def _validate_rust_anchor_selection(
             and not relaxed_external_liz_first_anchor
             and not early_anchor_waiver
         ):
-            return False, f"LIZ first anchor too weak relative to early ladder ({first_signal:.1f})"
+            return check_start_failure(f"LIZ first anchor too weak relative to early ladder ({first_signal:.1f})")
 
     first_anchor = int(round(float(scans[0])))
     second_anchor = int(round(float(scans[1])))
@@ -979,11 +1054,11 @@ def _validate_rust_anchor_selection(
                 and not relaxed_external_liz_first_anchor
                 and not early_anchor_waiver
             ):
-                return False, f"LIZ first anchor looks like baseline ({first_height:.1f} vs local max {local_max:.1f})"
+                return check_start_failure(f"LIZ first anchor looks like baseline ({first_height:.1f} vs local max {local_max:.1f})")
 
     first_gap = float(scans[1] - scans[0]) if scans.size >= 2 else float("inf")
     if first_gap > 95.0 and not early_anchor_waiver and not (_flt3_liz_override_enabled() and first_gap <= 160.0):
-        return False, f"LIZ first gap too large ({first_gap:.1f})"
+        return check_start_failure(f"LIZ first gap too large ({first_gap:.1f})")
 
     return True, "LIZ anchor checks passed"
 
@@ -1354,6 +1429,7 @@ def _apply_rust_result_to_fsa(fsa: FsaFile, res: dict[str, Any]) -> FsaFile | No
         return None
 
     ok, reason = _validate_rust_anchor_selection(fsa, scan_indices, expected_bps)
+    fsa.liz_range_validation_note = reason if ok and reason == _LIZ_RANGE_NOTE else ""
     if not ok:
         if not _allow_guardrail_review_hydration(
             fsa,
