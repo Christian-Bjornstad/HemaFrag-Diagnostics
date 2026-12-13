@@ -177,3 +177,81 @@ def test_flat_baseline_cannot_pass_even_when_start_looks_normal(bp):
     ok, reason = bridge._validate_rust_anchor_selection(fsa, scans, sizes)
     assert not ok
     assert f"{bp} bp" in reason
+
+
+def make_curved_tail(*, shift_bp=None, height_bp=None):
+    """Synthetic LIZ spacing with a compressed tail and a weaker first peak."""
+    fsa, _, sizes = make_liz()
+    gaps = [87, 147, 138, 222, 56, 55, 232, 280, 313, 230, 60, 304, 279, 228, 47]
+    scans = 1490 + np.cumsum([0, *gaps])
+    trace = np.zeros(4700)
+    x = np.arange(trace.size)
+    for i, bp in enumerate(sizes):
+        if bp == shift_bp:
+            scans[i] += 22
+        height = 500 if bp == 35 else 1200
+        if bp == height_bp:
+            height = 180
+        trace += height * np.exp(-0.5 * ((x - scans[i]) / 2.0) ** 2)
+    trace += 950 * np.exp(-0.5 * ((x - scans[0] - 16) / 2.0) ** 2)
+    fsa.size_standard = trace
+    return fsa, scans.tolist(), sizes
+
+
+def test_curved_tail_can_confirm_native_start_without_moving_any_peaks():
+    fsa, scans, sizes = make_curved_tail()
+    ok, reason = bridge._validate_rust_anchor_selection(fsa, scans, sizes)
+    assert ok, reason
+    assert "100-400" in reason
+
+
+@pytest.mark.parametrize("bp", [35, 50, 75, 100, 160, 250, 400, 450, 490, 500])
+@pytest.mark.parametrize("change", ["shift_bp", "height_bp"])
+def test_curved_tail_requires_strong_consistent_anchors(bp, change):
+    fsa, scans, sizes = make_curved_tail(**{change: bp})
+    assert not bridge._clonality_liz_range_supported(
+        fsa, np.array(scans), np.array(sizes), fsa.size_standard,
+    )
+
+
+@pytest.mark.parametrize("flag", [
+    {"suggested_review": True},
+    {"selected_baseline_like_anchor_count": 1},
+    {"selected_strong_baseline_anchor_count": 1},
+    {"reason_codes": ["poor_linear_liz_fit"]},
+])
+def test_curved_tail_never_overrides_native_warnings(flag):
+    fsa, scans, sizes = make_curved_tail()
+    fsa.rust_ladder_review_assessment.update(flag)
+    assert not bridge._validate_rust_anchor_selection(fsa, scans, sizes)[0]
+
+
+def test_gap_template_rejects_accumulated_drift_with_plausible_individual_gaps():
+    _, scans, sizes = make_curved_tail()
+    # Intervals of 289, 236 and 49 scans are individually plausible.
+    scans = np.array(scans)
+    scans[-3:] += [10, 18, 20]
+    assert not bridge._liz_compressed_tail_matches(scans, np.array(sizes), 3.0)
+
+
+@pytest.mark.parametrize("bp", LADDERS["LIZ500_250"]["sizes"][3:])
+def test_strong_extra_peak_only_blocks_a_conflicting_assignment(bp):
+    fsa, scans, sizes = make_curved_tail()
+    # A strong start avoids relying on any early-anchor waiver.
+    x = np.arange(fsa.size_standard.size)
+    fsa.size_standard += 700 * np.exp(-0.5 * ((x - scans[0]) / 2.0) ** 2)
+    i = sizes.index(bp)
+    extra = scans[i] + 26
+    fsa.size_standard += 12000 * np.exp(-0.5 * ((x - extra) / 2.0) ** 2)
+    assert bridge._validate_rust_anchor_selection(fsa, scans, sizes)[0]
+    scans[i] = extra
+    ok, reason = bridge._validate_rust_anchor_selection(fsa, scans, sizes)
+    assert not ok
+    assert f"{bp:g} bp" in reason
+
+
+def test_high_correctly_placed_peak_alone_is_not_an_error():
+    fsa, scans, sizes = make_curved_tail()
+    x = np.arange(fsa.size_standard.size)
+    fsa.size_standard += 12000 * np.exp(-0.5 * ((x - scans[8]) / 2.0) ** 2)
+    assert bridge._validate_rust_anchor_selection(fsa, scans, sizes)[0]

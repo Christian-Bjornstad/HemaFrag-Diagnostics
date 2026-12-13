@@ -899,9 +899,11 @@ def _clonality_liz_range_supported(
     floors[expected < 100] = 55.0
     peaks, props = find_peaks(trace, height=55.0, prominence=55.0)
     support = np.minimum(props["peak_heights"], props["prominences"])
-    for scan, floor in zip(scans, floors):
-        if not np.any((np.abs(peaks - scan) <= 1) & (support >= floor)):
-            return False
+    strengths = np.array([
+        np.max(support[np.abs(peaks - scan) <= 1], initial=0.0) for scan in scans
+    ])
+    if np.any(strengths < floors):
+        return False
 
     # A spline can interpolate even a wrongly assigned peak perfectly. Predict
     # each central anchor without itself and the edges without any edge data.
@@ -915,11 +917,93 @@ def _clonality_liz_range_supported(
         errors[i] = abs(np.polyval(fit, scans[i]) - expected[i])
     rules = LADDER_FIT_AUTO_ACCEPT_RULES[LADDER_FIT_PROFILE_CLONALITY_LIZ500]
     r2 = 1 - np.sum(errors[central] ** 2) / np.sum((y - y.mean()) ** 2)
-    return bool(
-        np.max(errors) <= rules["max_abs_error_bp"]
+    limit = rules["max_abs_error_bp"]
+    if not (
+        np.max(errors[expected <= 400]) <= limit
         and np.mean(errors[central]) <= rules["mean_abs_error_bp"]
         and r2 >= rules["r2_floor"]
-    )
+    ):
+        return False
+    if np.max(errors) <= limit:
+        return True
+
+    # A quadratic fitted through 400 bp can underestimate sizes at the
+    # compressed end of LIZ. Only use the independent gap template when all
+    # 16 native assignments are strong and only the relative start test fails.
+    if (
+        np.min(strengths) < MIN_SIZE_STANDARD_HEIGHT_LIZ
+        or scans[1] - scans[0] > 95
+        or assessment.get("selected_baseline_like_anchor_count", 0)
+        or assessment.get("selected_strong_baseline_anchor_count", 0)
+        or np.any(np.polyval(trend, scans[expected > 400]) >= expected[expected > 400])
+    ):
+        return False
+    first, second = int(scans[0]), int(scans[1])
+    if trace[first] < 0.20 * np.max(trace[max(0, first - 20):second + 1]):
+        return False
+
+    return _liz_compressed_tail_matches(scans, expected, limit)
+
+
+# Mirror LIZ_APEX_GAP_MEDIAN and P10/P90 in fraggler-core/primitives.rs.
+_LIZ_GAPS = np.array([76, 148, 139, 223, 56, 57, 234, 283, 312, 231, 59, 303, 278, 226, 46])
+
+
+def _liz_compressed_tail_matches(scans: np.ndarray, sizes: np.ndarray, limit: float) -> bool:
+    """Check local spacing and cumulative tail drift independently of the spline."""
+    median = _LIZ_GAPS
+    low = np.array([73, 142, 136, 217, 55, 56, 227, 277, 300, 224, 56, 290.2, 268, 219, 45])
+    high = np.array([81, 156, 148, 236, 60, 60, 247.8, 301, 328, 243.8, 62, 318.8, 295.8, 240, 50])
+    # Normalize by the independently checked 100–400 span. Allow one scan
+    # for rounding. Only the ambiguous 35–50 interval may exceed P90,
+    # still subject to the normal 95-scan cap and the predicted 35 bp check.
+    scale = (scans[12] - scans[3]) / median[3:12].sum()
+    gaps = np.diff(scans) / scale
+    if np.any(gaps < low - 1) or np.any(gaps[1:] > high[1:] + 1):
+        return False
+    # Also bound cumulative drift from 400, even if each gap looks normal.
+    offsets = np.cumsum(gaps[-3:] - median[-3:])
+    scans_per_bp = median[-3:] / np.diff(sizes[12:])
+    return bool(np.all(np.abs(offsets / scans_per_bp) <= limit))
+
+
+def _liz_peak_conflict(scans: np.ndarray, sizes: list[float], trace: np.ndarray) -> str | None:
+    """Flag a tall selected outlier only if another apex fits the LIZ spacing."""
+    from scipy.signal import find_peaks
+
+    from core.analysis._constants import LADDER_FIT_AUTO_ACCEPT_RULES, LADDER_FIT_PROFILE_CLONALITY_LIZ500
+    from core.assay_config import MIN_SIZE_STANDARD_HEIGHT_LIZ
+    from fraggler.ladders import LADDERS
+
+    expected = LADDERS["LIZ500_250"]["sizes"]
+    if len(sizes) != len(expected) or not np.allclose(sizes, expected, rtol=0, atol=1e-6):
+        return None
+    # Ignore the entire start region. One displaced interior assignment can
+    # distort two gaps, so use a median over all twelve 100–500 intervals.
+    core = scans[3:]
+    if core[0] < 0 or core[-1] >= trace.size:
+        return None
+    heights = trace[core.astype(int)]
+    typical = np.median(heights)
+    outliers = np.flatnonzero(heights > 2 * typical)
+    if not outliers.size or typical < MIN_SIZE_STANDARD_HEIGHT_LIZ:
+        return None
+    scale = np.median(np.diff(core) / _LIZ_GAPS[3:])
+    offsets = np.r_[0, np.cumsum(_LIZ_GAPS[3:])] * scale
+    peaks, _ = find_peaks(trace, height=MIN_SIZE_STANDARD_HEIGHT_LIZ, prominence=MIN_SIZE_STANDARD_HEIGHT_LIZ)
+    limit = LADDER_FIT_AUTO_ACCEPT_RULES[LADDER_FIT_PROFILE_CLONALITY_LIZ500]["max_abs_error_bp"]
+    for i in outliers:
+        # Predict from the two nearest other assignments. Both must support
+        # the same alternative within half the allowed sizing error.
+        neighbors = np.argsort(np.abs(offsets - offsets[i]))[1:3]
+        predictions = core[neighbors] + offsets[i] - offsets[neighbors]
+        tolerance = limit * np.abs((offsets[i] - offsets[neighbors]) / (sizes[i+3] - expected[neighbors+3]))
+        if np.any(np.abs(predictions - core[i]) <= tolerance):
+            continue
+        alternatives = peaks[np.all(np.abs(peaks[:, None] - predictions) <= tolerance / 2, axis=1)]
+        if alternatives.size:
+            return f"LIZ competing peak at {sizes[i+3]:g} bp (selected scan {core[i]:.0f}, alternative {alternatives[0]})"
+    return None
 
 
 def _validate_rust_anchor_selection(
@@ -1008,6 +1092,10 @@ def _validate_rust_anchor_selection(
             window = validation_trace[max(0, int(scan) - 1):int(scan) + 2]
             if not np.any(window > 0):
                 return False, f"LIZ anchor has no signal at {bp:g} bp"
+
+        conflict = _liz_peak_conflict(scans, expected_bps, validation_trace)
+        if conflict:
+            return False, conflict
 
     early_anchor_waiver = _liz_core_supports_early_anchor_waiver(
         scans, np.asarray(expected_bps, dtype=float), validation_trace,
